@@ -1,8 +1,10 @@
 package books
 
 import (
+	"bytes"
 	"crypto/md5" // #nosec G501 - MD5 used for file integrity verification, not cryptographic security
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -55,7 +57,7 @@ func (d *Downloader) DownloadBook(book *Book, format BookFormat, outputDir strin
 
 	var errs []error
 	for i, targetFile := range targetFiles {
-		if err := d.downloadBookFile(book, targetFile, format, outputDir, i); err != nil {
+		if err := d.downloadBookFile(book, targetFile, outputDir, i); err != nil {
 			errs = append(errs, fmt.Errorf("'%s' file %d/%d: %w", book.Title, i+1, len(targetFiles), err))
 			if d.settings.Quiet < 2 {
 				fmt.Fprintf(os.Stderr, "Failed: %v\n", errs[len(errs)-1])
@@ -68,22 +70,8 @@ func (d *Downloader) DownloadBook(book *Book, format BookFormat, outputDir strin
 
 // downloadBookFile downloads a single file of a book, validates its size and
 // checksum when available and optionally writes an NFO metadata file.
-func (d *Downloader) downloadBookFile(book *Book, targetFile *BookFile, format BookFormat, outputDir string, index int) error {
-	filename := targetFile.Filename
-	if !hasBaseName(filename) {
-		// Generate a filename if the API did not provide a usable one
-		title := api.FormatFilename(strings.ReplaceAll(book.Title, "—", "-"), true)
-		if title == "" {
-			title = api.FormatFilename(book.ID, true)
-		}
-		if title == "" {
-			title = "publication"
-		}
-		if index > 0 {
-			title = fmt.Sprintf("%s (%d)", title, index+1)
-		}
-		filename = fmt.Sprintf("%s.%s", title, d.getFileExtension(format))
-	}
+func (d *Downloader) downloadBookFile(book *Book, targetFile *BookFile, outputDir string, index int) error {
+	filename := d.localFilename(book, targetFile, index)
 	outputPath := filepath.Join(outputDir, filename)
 
 	// Skip files that are already fully downloaded
@@ -118,6 +106,26 @@ func (d *Downloader) downloadBookFile(book *Book, targetFile *BookFile, format B
 	}
 
 	return d.writeMetadataIfEnabled(book, targetFile, outputDir, filename)
+}
+
+// localFilename returns the name a book file is stored under. index is the
+// position of the file among the book's files of the same format.
+func (d *Downloader) localFilename(book *Book, file *BookFile, index int) string {
+	if hasBaseName(file.Filename) {
+		return file.Filename
+	}
+	// Generate a filename if the API did not provide a usable one
+	title := api.FormatFilename(strings.ReplaceAll(book.Title, "—", "-"), true)
+	if title == "" {
+		title = api.FormatFilename(book.ID, true)
+	}
+	if title == "" {
+		title = "publication"
+	}
+	if index > 0 {
+		title = fmt.Sprintf("%s (%d)", title, index+1)
+	}
+	return fmt.Sprintf("%s.%s", title, d.getFileExtension(file.Format))
 }
 
 // hasBaseName reports whether a filename has a real name besides its
@@ -161,23 +169,75 @@ func (d *Downloader) writeMetadataIfEnabled(book *Book, targetFile *BookFile, ou
 		return nil
 	}
 
-	title := targetFile.Title
-	if title == "" {
-		title = book.Title
-	}
-	meta := &metadata.FileMetadata{
-		Title:       title,
-		Filename:    filename,
-		Language:    book.Language,
-		URL:         targetFile.URL,
-		Description: book.Description,
-		Format:      string(targetFile.Format),
-		Publication: book.ID,
-		Issue:       book.Issue,
+	meta := bookFileMetadata(book, targetFile, filename)
+
+	// Files that differ only in their extension (such as the PDF and EPUB of
+	// a publication) would overwrite each other's "<stem>.nfo". All files of
+	// the book are considered, so the download order does not matter.
+	stem := func(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
+	var sameStem []*metadata.FileMetadata
+	index := make(map[BookFormat]int)
+	for i := range book.Files {
+		file := &book.Files[i]
+		name := d.localFilename(book, file, index[file.Format])
+		index[file.Format]++
+		if strings.EqualFold(stem(name), stem(filename)) {
+			sameStem = append(sameStem, bookFileMetadata(book, file, name))
+			meta.SharedName = meta.SharedName || name != filename
+		}
 	}
 
 	if err := metadata.Write(outputDir, filename, meta); err != nil {
 		return fmt.Errorf("failed to write metadata for %s: %w", filename, err)
+	}
+	if meta.SharedName {
+		if err := removeStaleNFO(metadata.NFOPath(outputDir, filename), sameStem); err != nil {
+			return fmt.Errorf("failed to remove old metadata for %s: %w", filename, err)
+		}
+	}
+	return nil
+}
+
+// bookFileMetadata describes one file of a book.
+func bookFileMetadata(book *Book, file *BookFile, filename string) *metadata.FileMetadata {
+	title := file.Title
+	if title == "" {
+		title = book.Title
+	}
+	return &metadata.FileMetadata{
+		Title:       title,
+		Filename:    filename,
+		Language:    book.Language,
+		URL:         file.URL,
+		Description: book.Description,
+		Format:      string(file.Format),
+		Publication: book.ID,
+		Issue:       book.Issue,
+	}
+}
+
+// removeStaleNFO removes a "<stem>.nfo" left by an earlier version. It is only
+// removed when it is exactly what would be generated for one of files, apart
+// from the download URL (which changes when a file is republished), so that
+// NFO files written or edited by someone else are kept.
+func removeStaleNFO(path string, files []*metadata.FileMetadata) error {
+	// #nosec G304 - path is derived from the managed download directory
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil // nothing that could be recognized as ours
+	}
+	var old struct {
+		URL string `xml:"uniqueid"`
+	}
+	if xml.Unmarshal(data, &old) != nil {
+		return nil
+	}
+	for _, meta := range files {
+		candidate := *meta
+		candidate.URL = old.URL
+		if want, err := metadata.Render(&candidate); err == nil && bytes.Equal(data, want) {
+			return os.Remove(path)
+		}
 	}
 	return nil
 }

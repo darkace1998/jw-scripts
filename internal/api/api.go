@@ -7,6 +7,10 @@ type Category struct {
 	Name     string
 	Home     bool
 	Contents []interface{} // Can contain either *Category or *Media
+	// Unlisted holds media outside the requested date range. They are never
+	// downloaded or written to the output; AssignFilenames only uses them to
+	// reserve filenames, so that names do not depend on the date filter.
+	Unlisted []*Media
 }
 
 // Media represents a single media item, like a video or audio file.
@@ -24,6 +28,10 @@ type Media struct {
 	// LocalPath is set for media imported from a local directory (--import);
 	// such files are copied instead of downloaded.
 	LocalPath string
+	// CopyFrom is set when an imported file is the same file as this indexed
+	// item; it is copied instead of downloaded, and named like any other
+	// indexed item.
+	CopyFrom string
 }
 
 // File represents a media file, like a video or audio file.

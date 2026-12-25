@@ -7,12 +7,15 @@ import (
 	"html"
 	"math"
 	"math/rand"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/darkace1998/jw-scripts/internal/api"
 	"github.com/darkace1998/jw-scripts/internal/config"
@@ -44,6 +47,16 @@ func ValidateMode(mode string) error {
 		}
 	}
 	return fmt.Errorf("unknown mode: %s (valid modes: filesystem, html, m3u, run, stdout, txt; add \"multi\" to html/m3u/txt for one file per category)", mode)
+}
+
+// ValidateSort checks that sort is a known sort order, so a typo is reported
+// instead of silently leaving the entries unsorted.
+func ValidateSort(order string) error {
+	switch order {
+	case "", "newest", "oldest", "name", "random":
+		return nil
+	}
+	return fmt.Errorf("unknown sort order: %s (valid orders: name, newest, oldest, random)", order)
 }
 
 // CreateOutput creates the output based on the settings.
@@ -139,9 +152,10 @@ func outputSingle(s *config.Settings, data []*api.Category, writer Writer) error
 	return writer.Dump()
 }
 
-// mediaSource returns the playlist location of a media item: the local file,
-// relative to the directory of the playlist file, when it has been
-// downloaded, and the URL otherwise.
+// mediaSource returns the playlist location of a media item: the local file
+// when it has been downloaded, and the URL otherwise. In a playlist file the
+// local path is relative to the file's directory; in stdout and run mode it is
+// usable from the current directory.
 func mediaSource(s *config.Settings, media *api.Media) string {
 	if media.Filename == "" {
 		return media.URL
@@ -149,6 +163,13 @@ func mediaSource(s *config.Settings, media *api.Media) string {
 	local := filepath.Join(s.WorkDir, s.SubDir, media.Filename)
 	if !fileExists(local) {
 		return media.URL
+	}
+	if !requiresOutputFilename(s.Mode) {
+		// Keep a player from reading the file name as an option
+		if strings.HasPrefix(local, "-") {
+			return "./" + local // filepath.Join would drop the "./"
+		}
+		return local
 	}
 	playlistDir := filepath.Dir(filepath.Join(s.WorkDir, s.OutputFilename))
 	if rel, err := filepath.Rel(playlistDir, local); err == nil {
@@ -234,12 +255,82 @@ func linkName(s *config.Settings, name, fallback string) string {
 	return api.FormatFilename(fallback, true)
 }
 
-// symlink creates a symlink unless one already exists at linkPath.
-func symlink(target, linkPath string) error {
-	if err := os.Symlink(target, linkPath); err != nil && !os.IsExist(err) {
-		return fmt.Errorf("failed to create symlink %s -> %s: %w", linkPath, target, err)
+// maxNameBytes is the longest file name most filesystems accept.
+const maxNameBytes = 255
+
+// numberedName returns name, with " (n)" before its extension when n > 0,
+// shortened on a rune boundary to fit in a file name. A dot in a directory
+// name does not start an extension.
+func numberedName(name string, n int, isDir bool) string {
+	suffix := ""
+	if n > 0 {
+		suffix = fmt.Sprintf(" (%d)", n)
 	}
-	return nil
+	ext := ""
+	if !isDir {
+		ext = filepath.Ext(name)
+	}
+	if len(suffix)+len(ext) >= maxNameBytes {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(name, ext)
+	if limit := maxNameBytes - len(suffix) - len(ext); len(stem) > limit {
+		for limit > 0 && !utf8.RuneStart(stem[limit]) {
+			limit--
+		}
+		stem = stem[:limit]
+	}
+	return stem + suffix + ext
+}
+
+// resolveLink returns the path a link at linkPath with the given target points
+// to. Relative targets start at the link's own directory.
+func resolveLink(linkPath, target string) string {
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(linkPath), target)
+	}
+	return filepath.Clean(target)
+}
+
+// symlink links to target from dir under name, or under the first free
+// "name (n)" when something else has that name, so items with the same name
+// are all listed. A link that already points to target is kept, so repeated
+// runs change nothing, and a dangling link is replaced.
+func symlink(target, dir, name string, isDir bool) error {
+	for n := 0; ; n++ {
+		linkPath := filepath.Join(dir, numberedName(name, n, isDir))
+		fail := func(err error) error {
+			return fmt.Errorf("failed to create symlink %s -> %s: %w", linkPath, target, err)
+		}
+
+		info, err := os.Lstat(linkPath)
+		switch {
+		case err == nil:
+			if info.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			current, err := os.Readlink(linkPath)
+			if err != nil {
+				return fail(err)
+			}
+			if resolveLink(linkPath, current) == resolveLink(linkPath, target) {
+				return nil
+			}
+			if _, err := os.Stat(linkPath); !os.IsNotExist(err) {
+				continue
+			}
+			if err := os.Remove(linkPath); err != nil {
+				return fail(err)
+			}
+		case !os.IsNotExist(err):
+			return fail(err)
+		}
+
+		if err := os.Symlink(target, linkPath); err != nil {
+			return fail(err)
+		}
+		return nil
+	}
 }
 
 // outputFilesystem builds a browsable directory tree of symlinks. Names come
@@ -276,8 +367,7 @@ func outputFilesystem(s *config.Settings, data []*api.Category) error {
 			if err != nil {
 				return err
 			}
-			linkPath := filepath.Join(s.WorkDir, linkName(s, category.Name, key))
-			if err := symlink(targetPath, linkPath); err != nil {
+			if err := symlink(targetPath, s.WorkDir, linkName(s, category.Name, key), true); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -298,7 +388,7 @@ func outputFilesystem(s *config.Settings, data []*api.Category) error {
 				if err != nil {
 					return err
 				}
-				if err := symlink(targetPath, filepath.Join(catDir, linkName(s, v.Name, subKey))); err != nil {
+				if err := symlink(targetPath, catDir, linkName(s, v.Name, subKey), true); err != nil {
 					errs = append(errs, err)
 				}
 			case *api.Media:
@@ -317,7 +407,7 @@ func outputFilesystem(s *config.Settings, data []*api.Category) error {
 				if err != nil {
 					return err
 				}
-				if err := symlink(targetPath, filepath.Join(catDir, name)); err != nil {
+				if err := symlink(targetPath, catDir, name, false); err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -336,11 +426,17 @@ func cleanSymlinks(s *config.Settings, dataDir string) error {
 	}
 
 	if fileExists(dataDir) {
-		err := filepath.WalkDir(dataDir, func(path string, d os.DirEntry, err error) error {
+		// The data directory may itself be a symlink (to another disk, say):
+		// clean the directory it points to and keep the link
+		root, err := filepath.EvalSymlinks(dataDir)
+		if err != nil {
+			return err
+		}
+		err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if d.Type()&os.ModeSymlink != 0 {
+			if path != root && d.Type()&os.ModeSymlink != 0 {
 				// #nosec G122 - removing symlinks we created under our own data directory
 				return os.Remove(path)
 			}
@@ -432,6 +528,8 @@ type TxtWriter struct {
 	start        string
 	end          string
 	formatter    func(PlaylistEntry) string
+	// link, when set, returns the form in which a source is written to the file
+	link func(string) string
 }
 
 // NewTxtWriter creates a new TxtWriter instance for writing playlist entries to a text file
@@ -482,7 +580,13 @@ func (w *TxtWriter) LoadExisting() error {
 		return err
 	}
 
-	body := strings.TrimPrefix(string(data), w.start)
+	text := string(data)
+	// Without a final newline (hand-edited file) the first appended entry
+	// would be glued to the last line
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	body := strings.TrimPrefix(text, w.start)
 	body = strings.TrimSuffix(body, w.end)
 	w.existingBody = body
 
@@ -493,6 +597,11 @@ func (w *TxtWriter) LoadExisting() error {
 		}
 		if m := hrefRegex.FindStringSubmatch(line); m != nil {
 			w.history[html.UnescapeString(m[1])] = true
+			// Earlier versions quoted hrefs like Go strings, which doubles
+			// backslashes and escapes characters such as non-breaking spaces
+			if raw, err := strconv.Unquote(`"` + m[1] + `"`); err == nil {
+				w.history[html.UnescapeString(raw)] = true
+			}
 			continue
 		}
 		w.history[line] = true
@@ -510,7 +619,8 @@ func singleLine(s string) string {
 func (w *TxtWriter) Add(entry PlaylistEntry) {
 	entry.Name = singleLine(entry.Name)
 	entry.Source = singleLine(entry.Source)
-	if !w.history[entry.Source] {
+	known := w.history[entry.Source] || (w.link != nil && w.history[w.link(entry.Source)])
+	if !known {
 		w.queue = append(w.queue, entry)
 		w.history[entry.Source] = true
 	}
@@ -528,6 +638,11 @@ func (w *TxtWriter) Dump() error {
 		b.WriteString(w.formatter(entry) + "\n")
 	}
 	b.WriteString(w.end)
+
+	// #nosec G301 - playlist directories must be readable by media players
+	if err := os.MkdirAll(filepath.Dir(w.path), 0o755); err != nil {
+		return err
+	}
 
 	tmp := w.path + ".tmp"
 	// Playlists are read by media players, possibly as another user.
@@ -560,6 +675,23 @@ func NewM3uWriter(s *config.Settings) (*TxtWriter, error) {
 
 // --- HtmlWriter ---
 
+// htmlLink returns the href of a playlist source. URLs stay as they are; local
+// paths become percent-encoded links, so that characters such as ?, # and %
+// stay part of the file name.
+func htmlLink(source string) string {
+	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
+		return source
+	}
+	// String prefixes "./" when a colon would make the first segment a scheme
+	u := url.URL{Path: filepath.ToSlash(source)}
+	// An absolute Windows path (drive letter or share) needs the file scheme
+	if filepath.VolumeName(source) != "" {
+		u.Scheme = "file"
+		u.Path = "/" + strings.TrimPrefix(u.Path, "/")
+	}
+	return u.String()
+}
+
 // NewHTMLWriter creates a new TxtWriter configured for HTML format
 func NewHTMLWriter(s *config.Settings) (*TxtWriter, error) {
 	w, err := NewTxtWriter(s)
@@ -568,8 +700,9 @@ func NewHTMLWriter(s *config.Settings) (*TxtWriter, error) {
 	}
 	w.start = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"/></head><body>\n"
 	w.end = "</body></html>\n"
+	w.link = htmlLink
 	w.formatter = func(e PlaylistEntry) string {
-		return fmt.Sprintf("<a href=%q>%s</a><br>", html.EscapeString(e.Source), html.EscapeString(e.Name))
+		return `<a href="` + html.EscapeString(htmlLink(e.Source)) + `">` + html.EscapeString(e.Name) + "</a><br>"
 	}
 	return w, nil
 }
@@ -628,13 +761,14 @@ func (w *CommandWriter) Dump() error {
 		return errors.New("run mode requires a command to be specified")
 	}
 
-	var args []string
+	// A copy: appending to Command[1:] could write into the settings' slice
+	args := append([]string(nil), w.s.Command[1:]...)
 	for _, entry := range w.queue {
 		args = append(args, entry.Source)
 	}
 
 	// #nosec G204 - Command is user-configurable via CLI flags for external tool integration
-	cmd := exec.Command(w.s.Command[0], append(w.s.Command[1:], args...)...)
+	cmd := exec.Command(w.s.Command[0], args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()

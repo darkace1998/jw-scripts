@@ -185,7 +185,22 @@ func (m *VideoManager) setRandomVideo() bool {
 			return true
 		}
 	}
-	return false
+
+	// Every video is in the history (the others were deleted, say): play the
+	// one that was played longest ago
+	lastPlayed := make(map[string]int)
+	for i, vid := range m.history {
+		lastPlayed[vid] = i
+	}
+	oldest := files[0]
+	for _, vid := range files[1:] {
+		if lastPlayed[vid] < lastPlayed[oldest] {
+			oldest = vid
+		}
+	}
+	m.video = oldest
+	m.pos = 0
+	return true
 }
 
 func (m *VideoManager) calculatePos() int {
@@ -200,6 +215,9 @@ func (m *VideoManager) calculatePos() int {
 }
 
 func (m *VideoManager) playVideo() error {
+	// Set before the first dump, which would otherwise count the previous
+	// video's playing time towards this one
+	m.startTime = time.Now()
 	if err := m.writeDump(); err != nil {
 		return err
 	}
@@ -220,7 +238,6 @@ func (m *VideoManager) playVideo() error {
 		cmd.Stderr = os.Stderr
 	}
 
-	m.startTime = time.Now()
 	err := cmd.Run()
 	if m.ctx.Err() != nil {
 		// Interrupted: keep the video unfinished and remember the position

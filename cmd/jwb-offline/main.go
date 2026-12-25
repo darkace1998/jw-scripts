@@ -23,6 +23,8 @@ var rootCmd = &cobra.Command{
 	Short:   "Shuffle and play videos in DIR",
 	Version: version,
 	Args:    cobra.MaximumNArgs(1),
+	// main prints the error; cobra must not print it a second time
+	SilenceErrors: true,
 	Run: func(_ *cobra.Command, args []string) {
 		dir, err := cli.WorkDir(args, ".")
 		if err != nil {

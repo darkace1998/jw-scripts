@@ -11,6 +11,8 @@ package metadata
 import (
 	"bytes"
 	"encoding/xml"
+	"fmt"
+	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
@@ -34,6 +36,9 @@ type FileMetadata struct {
 	Publication     string
 	Issue           string
 	Format          string
+	// SharedName keeps the extension in the NFO name ("Song.mp3.nfo"), for a
+	// file whose stem is shared with another media file.
+	SharedName bool
 }
 
 // nfo is the XML document written for every file. The root element is
@@ -63,6 +68,12 @@ type uniqueID struct {
 // the name media servers look for.
 func NFOPath(dir, filename string) string {
 	return filepath.Join(dir, strings.TrimSuffix(filename, filepath.Ext(filename))+".nfo")
+}
+
+// SharedNFOPath returns the path of the NFO sidecar used with
+// FileMetadata.SharedName: the full filename followed by ".nfo".
+func SharedNFOPath(dir, filename string) string {
+	return filepath.Join(dir, filename+".nfo")
 }
 
 // LegacySidecarPath returns the path of the JSON sidecar written by earlier
@@ -126,9 +137,14 @@ func Write(dir, filename string, meta *FileMetadata) error {
 	}
 
 	path := NFOPath(dir, filename)
+	if meta.SharedName {
+		path = SharedNFOPath(dir, filename)
+	}
 	// #nosec G304 - path is derived from the managed download directory
 	if existing, err := os.ReadFile(path); err != nil || !bytes.Equal(existing, data) {
-		tmp := path + ".tmp"
+		// The temporary name is short, so that it fits wherever the NFO name
+		// itself does not exceed the filesystem limit.
+		tmp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".nfo-%08x.tmp", crc32.ChecksumIEEE([]byte(filepath.Base(path)))))
 		// NFO files must be readable by media servers that often run as a
 		// different user, so they are world-readable like the media files.
 		// #nosec G306 - metadata files are intentionally world-readable

@@ -52,12 +52,13 @@ func Process(s *config.Settings, index func() ([]*api.Category, error)) error {
 		if err != nil {
 			return errors.Join(append(errs, fmt.Errorf("offline import failed: %w", err))...)
 		}
-		data = append(data, importedData...)
+		data = importer.Merge(s, data, importedData)
 		// Keep imported filenames and resolve clashes with indexed media
 		api.AssignFilenames(s, data)
 	}
 
-	if s.Download || s.DownloadSubtitles {
+	// DownloadAll also copies imported files and writes metadata
+	if s.Download || s.DownloadSubtitles || s.ImportDir != "" || s.WriteMetadata {
 		if err := downloader.DownloadAll(s, data); err != nil {
 			errs = append(errs, err)
 		}

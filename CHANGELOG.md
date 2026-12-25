@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Downloaded files, directories, playlists and metadata files are readable by other users (for media servers running as a different user).
 - `jwb-books` computes year-based publication codes (daily text, publications index, circuit assembly, convention) from the current date and falls back to the previous edition, instead of using hard-coded 2024/2025 codes. The `magazines` category downloads the latest Watchtower and Awake! issues, or the one given with the new `--issue YYYYMM` flag.
 - Diagnostic tools moved from `cmd/` to `tools/`, so `go build ./cmd/...` and the Docker image contain only the four commands.
+- `jwb-books --category bible` downloads the complete New World Translation (`nwt`) and uses the Study Edition (`nwtsty`) only in languages without it.
+- `--quality` picks the lowest-resolution file when nothing fits the limit.
 
 ### Added
 - `--version` for all commands; release and Docker builds embed the version.
@@ -39,10 +41,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `jwb-books` filenames from the API are sanitized (a crafted URL could write outside the output directory on Windows), downloads go through a `.part` file, and errors go to stderr with a non-zero exit status.
 - `jwb-offline` had a data race when saving its state on Ctrl+C/SIGTERM and printed a false shutdown message on errors; the player is now stopped cleanly and the position is saved. A deleted video from the saved state is skipped.
 - The Docker container stopped before starting the schedule when the first run failed.
-- The Docker base image moved from the end-of-life Alpine 3.20 to Alpine 3.22; `supercronic` is built from source and checked against the Go checksum database instead of being downloaded without verification.
+- The Docker base image moved from the end-of-life Alpine 3.20 to Alpine 3.24; `supercronic` is built from source and checked against the Go checksum database instead of being downloaded without verification.
 - Release builds set `main.version` (the flag was a no-op), manual release runs build the requested tag, the tag input can no longer inject shell commands, and pre-release tags are published as pre-releases without updating the Docker `latest` tag.
 - CI pins GitHub Actions to commit SHAs and golangci-lint to a fixed version; Codecov uploads use the current action inputs.
-- `go.mod` requests a patched Go 1.25 toolchain; builds on platforms other than Linux, macOS and Windows no longer fail (`--free` reports that it is unsupported there).
+- `go.mod` requires Go 1.26.0; builds on platforms other than Linux, macOS and Windows no longer fail (`--free` reports that it is unsupported there).
+- `jwb-books --category yearbooks` always failed: the API answers HTTP 400 for unknown publications and languages, which now falls back to the older edition like a 404.
+- `jwb-books --category bible` had no EPUB in English and nothing in Spanish, because the Study Edition only covers part of the Bible there.
+- A PDF and an EPUB of the same publication overwrote each other's NFO file; such files now get `<filename>.nfo`.
+- `--friendly` names no longer depend on `--update`, `--latest` or `--since`, so new videos with a repeated title are downloaded.
+- `--import` works without `--download`, and `jwb-index` then needs no network access; `--metadata` works without `--download`.
+- An imported file that is also in the index is not downloaded again.
+- `jwb-music --exclude` applies to the requested music categories.
+- Very long titles are shortened to fit the 255-byte filename limit.
+- Playlists: the output directory is created, `run` and `stdout` modes use paths that are valid from the current directory, and HTML links are URL-encoded.
+- Filesystem mode keeps items with the same title as `name (1)`, and `--clean-symlinks` no longer removes a data directory that is itself a symlink.
+- `jwb-offline` no longer gets stuck when all videos are in the history, and saves the right position for a new video.
+- `--since` is respected with `--latest` and `--update`, and `--update` writes the category name (genre) into NFO files.
+- An MP3 and an MP4 with the same name no longer share one NFO file (the MP3's is `<name>.mp3.nfo`).
+- Invalid `--sort` values are rejected, flag errors are printed once and JW Broadcasting issue numbers are corrected.
 
 ## [v1.7.1] - 2026-08-04
 

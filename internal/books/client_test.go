@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +120,84 @@ func TestGetBookSanitizesFilenames(t *testing.T) {
 	}
 	if name := book.Files[0].Filename; name != "evil.pdf" {
 		t.Errorf("Filename = %q, want backslashes removed", name)
+	}
+}
+
+// The live API answers unknown publication codes and languages with 400.
+func TestGetCategoryFallsBackOnBadRequest(t *testing.T) {
+	withNow(t, time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pub") != "dx24" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"pub":"dx24","files":{"E":{"PDF":[{"file":{"url":"https://x/dx24.pdf"}}]}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := NewClient(&config.Settings{Quiet: 2})
+	c.baseURL = srv.URL
+
+	cat, err := c.GetCategory("E", "yearbooks")
+	if err != nil {
+		t.Fatalf("GetCategory() returned error: %v", err)
+	}
+	if len(cat.Books) != 1 || cat.Books[0].ID != "dx24" {
+		t.Errorf("expected fallback to dx24, got %+v", cat.Books)
+	}
+
+	_, err = c.GetBook("E", "dx25")
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "400") {
+		t.Errorf("expected ErrNotFound naming status 400, got %v", err)
+	}
+}
+
+func TestServerErrorsAreNotReportedAsNotFound(t *testing.T) {
+	httpx.RetryDelay = time.Millisecond
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+		}))
+		c := NewClient(&config.Settings{Quiet: 2})
+		c.baseURL = srv.URL
+
+		if _, err := c.GetBook("E", "x"); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("status %d: expected a real error, got %v", status, err)
+		}
+		srv.Close()
+	}
+}
+
+func TestBiblePrefersCompleteTranslation(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		available string
+	}{
+		{name: "complete Bible", available: "nwt"},
+		{name: "Study Edition only", available: "nwtsty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				// Like the live API, reject MP4 for the whole Bible, and
+				// only list the first chapter when a book number is given.
+				badFormats := q.Get("pub") == "nwt" && strings.Contains(q.Get("fileformat"), "MP4")
+				if q.Get("pub") != tt.available || badFormats || q.Has("booknum") {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"pub":%q,"files":{"E":{"EPUB":[{"file":{"url":"https://x/b.epub"}}]}}}`, q.Get("pub"))
+			}))
+			t.Cleanup(srv.Close)
+			c := NewClient(&config.Settings{Quiet: 2})
+			c.baseURL = srv.URL
+
+			cat, err := c.GetCategory("E", "bible")
+			if err != nil {
+				t.Fatalf("GetCategory() returned error: %v", err)
+			}
+			if len(cat.Books) != 1 || cat.Books[0].ID != tt.available {
+				t.Errorf("expected %s, got %+v", tt.available, cat.Books)
+			}
+		})
 	}
 }

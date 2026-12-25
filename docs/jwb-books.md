@@ -59,7 +59,7 @@ The following publication categories are available:
 
 | Category Key | Name | Description | Publications |
 |---|---|---|---|
-| `bible` | Bible | New World Translation of the Holy Scriptures | nwtsty |
+| `bible` | Bible | New World Translation of the Holy Scriptures | `nwt`, else `nwtsty` (Study Edition) in languages without it |
 | `daily-text` | Daily Text | Examining the Scriptures Daily | `es` + current year (e.g. es26), else last year's |
 | `yearbooks` | Yearbooks | Watch Tower Publications Index and Yearbooks | newest `dx` edition of the last 3 years |
 | `circuit-assembly` | Circuit Assembly Programs | Circuit Assembly Programs | `ca-brpgm` for the current service year |
@@ -69,6 +69,15 @@ The following publication categories are available:
 Yearly publication codes are computed from the current date, so the categories stay current without updates to the tool. `--list-categories` shows the codes that will be tried first.
 
 Files are downloaded to a `.part` file and only kept when the size and MD5 checksum reported by the API match. Files that are already complete are skipped. The command exits with a non-zero status if a publication could not be found or downloaded.
+
+The complete Bible (`nwt`) comes as follows, where the language has the format:
+
+- `pdf` and `epub`: one file each.
+- `mp3`: one file per chapter, about 1,200 files (2.7 GB in English).
+- `rtf` and `brl`: one file per Bible book in two variants (with and without footnotes), plus a ZIP file of each variant.
+- `mp4` is not available.
+
+With `--metadata`, files that differ only in their extension (such as a PDF and an EPUB) get `<filename>.nfo` instead of sharing one NFO file.
 
 To see all available categories for a specific language:
 

@@ -28,6 +28,8 @@ var rootCmd = &cobra.Command{
 	Short:   "Index or download media from jw.org",
 	Version: version,
 	Args:    cobra.MaximumNArgs(1),
+	// main prints errors, so cobra must not print them as well
+	SilenceErrors: true,
 	Run: func(_ *cobra.Command, args []string) {
 		dir, err := cli.WorkDir(args, ".")
 		if err != nil {
@@ -137,10 +139,13 @@ func run(s *config.Settings) error {
 		return nil
 	}
 
-	if s.Mode == "" && !s.Download && !s.DownloadSubtitles && s.ImportDir == "" {
+	if s.Mode == "" && !s.Download && !s.DownloadSubtitles && s.ImportDir == "" && !s.WriteMetadata {
 		return fmt.Errorf("please use --mode or --download")
 	}
 	if err := output.ValidateMode(s.Mode); err != nil {
+		return err
+	}
+	if err := output.ValidateSort(s.Sort); err != nil {
 		return err
 	}
 
@@ -152,29 +157,8 @@ func run(s *config.Settings) error {
 		}
 	}
 
-	// Parse --since date if provided
-	if sinceDate != "" {
-		t, err := time.Parse("2006-01-02", sinceDate)
-		if err != nil {
-			return fmt.Errorf("invalid --since date %q (expected YYYY-MM-DD): %w", sinceDate, err)
-		}
-		s.MinDate = t.Unix()
-	}
-
-	if s.Latest {
-		// Set date range for 31-day window: from today back to 31 days ago when --latest flag is used
-		now := time.Now()
-		startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-		thirtyOneDaysAgo := startOfToday.AddDate(0, 0, -31)
-		endOfToday := startOfToday.AddDate(0, 0, 1).Add(-time.Nanosecond) // End of today
-
-		s.MinDate = thirtyOneDaysAgo.Unix()
-		s.MaxDate = endOfToday.Unix()
-
-		if s.Quiet < 1 {
-			fmt.Fprintf(os.Stderr, "filtering to content from %s through %s (past 31 days)\n",
-				thirtyOneDaysAgo.Format("2006-01-02"), endOfToday.Format("2006-01-02"))
-		}
+	if err := setDateRange(s, sinceDate, time.Now()); err != nil {
+		return err
 	}
 
 	if s.Mode == "run" {
@@ -198,5 +182,50 @@ func run(s *config.Settings) error {
 		s.SubDir = "jwb-" + s.Lang
 	}
 
-	return cli.Process(s, client.ParseBroadcasting)
+	index := client.ParseBroadcasting
+	if offlineImport(s) {
+		index = func() ([]*api.Category, error) { return nil, nil }
+	}
+	return cli.Process(s, index)
+}
+
+// offlineImport reports whether only files from the import directory are
+// wanted, so nothing has to be indexed from the network.
+func offlineImport(s *config.Settings) bool {
+	return s.ImportDir != "" && !s.Download && !s.DownloadSubtitles && s.Mode == "" && !s.WriteMetadata
+}
+
+// setDateRange applies --since and --latest. --latest selects the 31-day
+// window ending today; an explicit --since sets the start of that window.
+func setDateRange(s *config.Settings, since string, now time.Time) error {
+	var start time.Time
+	if since != "" {
+		t, err := time.Parse("2006-01-02", since)
+		if err != nil {
+			return fmt.Errorf("invalid --since date %q (expected YYYY-MM-DD): %w", since, err)
+		}
+		start = t
+		s.MinDate = t.Unix()
+	}
+
+	if !s.Latest {
+		return nil
+	}
+
+	startOfToday := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	endOfToday := startOfToday.AddDate(0, 0, 1).Add(-time.Nanosecond) // End of today
+	s.MaxDate = endOfToday.Unix()
+
+	window := ""
+	if since == "" {
+		start = startOfToday.AddDate(0, 0, -31)
+		s.MinDate = start.Unix()
+		window = " (past 31 days)"
+	}
+
+	if s.Quiet < 1 {
+		fmt.Fprintf(os.Stderr, "filtering to content from %s through %s%s\n",
+			start.Format("2006-01-02"), endOfToday.Format("2006-01-02"), window)
+	}
+	return nil
 }

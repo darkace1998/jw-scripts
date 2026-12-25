@@ -163,3 +163,39 @@ func TestFromMediaImportedAndNilCategory(t *testing.T) {
 		t.Error("expected no URL for imported media")
 	}
 }
+
+func TestWriteSharedName(t *testing.T) {
+	dir := t.TempDir()
+	if err := Write(dir, "Song.mp3", &FileMetadata{Title: "Audio", Filename: "Song.mp3", SharedName: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := SharedNFOPath(dir, "Song.mp3"), filepath.Join(dir, "Song.mp3.nfo"); got != want {
+		t.Errorf("SharedNFOPath() = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Song.mp3.nfo")); err != nil {
+		t.Errorf("NFO not created under the full filename: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Song.nfo")); !os.IsNotExist(err) {
+		t.Error("did not expect the NFO under the shared stem")
+	}
+}
+
+func TestWriteLongFilename(t *testing.T) {
+	dir := t.TempDir()
+	// 250 bytes: the longest name a download can have, with ".part" added
+	name := strings.Repeat("a", 246) + ".mp4"
+	for _, shared := range []bool{false, true} {
+		if err := Write(dir, name, &FileMetadata{Title: "Long", Filename: name, SharedName: shared}); err != nil {
+			t.Fatalf("Write(SharedName=%v) returned error: %v", shared, err)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected the two NFO files and no temporary files, got %v, %v", entries, err)
+	}
+	for _, entry := range entries {
+		if fi, err := entry.Info(); err != nil || fi.Mode().Perm()&0o044 != 0o044 {
+			t.Errorf("%s is not readable by group/others", entry.Name())
+		}
+	}
+}

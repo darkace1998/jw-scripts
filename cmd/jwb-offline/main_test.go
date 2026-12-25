@@ -15,3 +15,13 @@ func TestJwbOfflineHelp(t *testing.T) {
 		t.Errorf("help output missing 'jwb-offline': %s", out)
 	}
 }
+
+func TestJwbOfflineFlagErrorPrintedOnce(t *testing.T) {
+	out, err := exec.Command("go", "run", ".", "--no-such-flag").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected an error, got output: %s", out)
+	}
+	if n := strings.Count(string(out), "unknown flag"); n != 1 {
+		t.Errorf("error printed %d times, want once:\n%s", n, out)
+	}
+}

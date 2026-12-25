@@ -14,6 +14,7 @@ import (
 	"github.com/darkace1998/jw-scripts/internal/cli"
 	"github.com/darkace1998/jw-scripts/internal/config"
 	"github.com/darkace1998/jw-scripts/internal/output"
+	"github.com/darkace1998/jw-scripts/internal/util"
 	"github.com/spf13/cobra"
 )
 
@@ -54,6 +55,8 @@ You can also download JW Broadcasting monthly programs as MP3 using:
 By default, it downloads all available music files. Use flags to customize the behavior.`,
 	Version: version,
 	Args:    cobra.MaximumNArgs(1),
+	// main prints errors, so cobra must not print them as well
+	SilenceErrors: true,
 	Run: func(_ *cobra.Command, args []string) {
 		dir, err := cli.WorkDir(args, "./music")
 		if err != nil {
@@ -137,10 +140,13 @@ func run(s *config.Settings) error {
 		return nil
 	}
 
-	if s.Mode == "" && !s.Download && s.ImportDir == "" {
+	if s.Mode == "" && !s.Download && s.ImportDir == "" && !s.WriteMetadata {
 		return fmt.Errorf("please use --mode or --download (download is enabled by default)")
 	}
 	if err := output.ValidateMode(s.Mode); err != nil {
+		return err
+	}
+	if err := output.ValidateSort(s.Sort); err != nil {
 		return err
 	}
 
@@ -150,6 +156,12 @@ func run(s *config.Settings) error {
 			s.Sort = "newest"
 		}
 	}
+
+	categories, err := includedCategories(s.IncludeCategories, s.ExcludeCategories)
+	if err != nil {
+		return err
+	}
+	s.IncludeCategories = categories
 
 	// Parse --since date if provided
 	if sinceDate != "" {
@@ -174,6 +186,21 @@ func run(s *config.Settings) error {
 	}
 
 	return cli.Process(s, func() ([]*api.Category, error) { return indexMusic(s, client) })
+}
+
+// includedCategories returns the requested categories without the excluded
+// ones. It is an error when none is left.
+func includedCategories(include, exclude []string) ([]string, error) {
+	var categories []string
+	for _, cat := range include {
+		if !util.Contains(exclude, cat) {
+			categories = append(categories, cat)
+		}
+	}
+	if len(categories) == 0 {
+		return nil, errors.New("no categories left to index: all requested categories are listed in --exclude")
+	}
+	return categories, nil
 }
 
 // indexMusic indexes the requested music categories, including the special
