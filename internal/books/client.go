@@ -124,7 +124,9 @@ func (c *Client) GetCategories() ([]BookCategory, error) {
 			Key:         "bible",
 			Name:        "Bible",
 			Description: "New World Translation of the Holy Scriptures",
-			candidates:  [][]string{{"nwtsty"}},
+			// The Study Edition does not cover the whole Bible, so it is
+			// only used where the complete one is not available.
+			candidates: [][]string{{"nwt", "nwtsty"}},
 		},
 		{
 			Key:         "daily-text",
@@ -379,7 +381,7 @@ func (c *Client) GetAPILimitations() string {
 Available Features:
 - Multiple formats: PDF, EPUB, MP3, MP4, RTF, BRL
 - 25+ languages including major world languages
-- Bible (New World Translation Study Edition)
+- Bible (New World Translation)
 - Daily text for the current year
 - Latest publications index
 - Current circuit assembly and convention materials
@@ -401,7 +403,13 @@ func (c *Client) getPublicationDataForLanguage(pubCode, issue, lang string) (*Pu
 	params := url.Values{}
 	params.Set("output", "json")
 	params.Set("pub", pubCode)
-	params.Set("fileformat", "PDF,EPUB,MP3,MP4,RTF,BRL")
+	// For the complete Bible the API rejects MP4 unless a single Bible book
+	// is named, and naming one limits the audio to that book.
+	if pubCode == "nwt" {
+		params.Set("fileformat", "PDF,EPUB,MP3,RTF,BRL")
+	} else {
+		params.Set("fileformat", "PDF,EPUB,MP3,MP4,RTF,BRL")
+	}
 	params.Set("alllangs", "0")
 	params.Set("langwritten", lang)
 	params.Set("txtCMSLang", lang)
@@ -418,8 +426,9 @@ func (c *Client) getPublicationDataForLanguage(pubCode, issue, lang string) (*Pu
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("publication '%s': %w", pubCode, ErrNotFound)
+	// Unknown publication codes and languages are answered with 400, not 404
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusBadRequest {
+		return nil, fmt.Errorf("API returned status %d for publication '%s': %w", resp.StatusCode, pubCode, ErrNotFound)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("API returned status %d for publication '%s'", resp.StatusCode, pubCode)
