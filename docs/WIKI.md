@@ -22,10 +22,10 @@ The `jwb-index` command is used to index and download media from jw.org.
 | `--free` | | `0` | disk space in MiB to keep free |
 | `--friendly` | `-H` | `false` | save downloads with human readable names |
 | `--hard-subtitles` | | `false` | prefer videos with hard-coded subtitles |
-| `--import` | | `""` | copy media files from this directory into the library (offline import) |
+| `--import` | | `""` | copy media files from this directory into the library (offline import), also without `--download` |
 | `--lang` | `-l` | `E` | language code |
 | `--languages` | `-L` | `false` | display a list of valid language codes |
-| `--latest` | `-D` | `false` | fetch subtitles and videos from the past 31 days up to today (31-day window ending today) |
+| `--latest` | `-D` | `false` | fetch subtitles and videos from the past 31 days up to today; `--since` sets a different start |
 | `--limit-rate` | `-R` | `25.0` | maximum download rate, in megabytes/s |
 | `--list-categories` | `-C` | `""` | print a list of (sub) category names |
 | `--list-categories-all` | | `false` | list all available root categories |
@@ -33,11 +33,11 @@ The `jwb-index` command is used to index and download media from jw.org.
 | `--mode` | `-m` | `""` | output mode (filesystem, html, m3u, run, stdout, txt; `txtmulti`, `m3umulti` and `htmlmulti` write one file per category) |
 | `--output` | `-o` | `""` | output filename for txt/m3u/html modes |
 | `--no-warning` | | `false` | do not warn when the disk space limit (`--free`) seems wrong |
-| `--quality` | `-Q` | `720` | maximum video quality |
+| `--quality` | `-Q` | `720` | maximum video quality; when no file is within it, the lowest resolution is used |
 | `--quiet` | `-q` | `0` | less info, can be repeated (`-q`, `-qq`) or given a level (`--quiet=2`) |
 | `--safe-filenames` | | `false` (Windows: `true`) | use filesystem-safe filenames (automatically enabled on Windows) |
-| `--since` | | `""` | only index media newer than this date (YYYY-MM-DD) |
-| `--sort` | | `""` | sort output (newest, oldest, name, random) |
+| `--since` | | `""` | only index media newer than this date (YYYY-MM-DD); with `--latest` or `--update`, the start of their window |
+| `--sort` | | `""` | sort output (newest, oldest, name, random); other values are rejected |
 | `--update` | | `false` | update existing categories with the latest videos |
 
 ## `jwb-offline`
@@ -50,20 +50,37 @@ The `jwb-offline` command is used to shuffle and play videos in a directory.
 | `--cmd` | `mpv --start {} --no-terminal` | video player command (`{}` is replaced with the start position in seconds) |
 | `--quiet` | `0` | less info, can be repeated (`-q`, `-qq`) or given a level (`--quiet=2`) |
 
+Recently played videos are not picked again. When every video in the directory is in that history, the one played longest ago is next.
+
 On Ctrl+C or `SIGTERM` the player is stopped and the position is saved in `dump.json`, so playback resumes there next time.
 
 ## Downloads and filenames
 
 - Each media item is downloaded once, even when it appears in several categories.
-- With `--friendly`, media with the same title get a ` (1)`, ` (2)`, ... suffix. The oldest item keeps the plain name, so names stay the same between runs.
+- With `--friendly`, media with the same title get a ` (1)`, ` (2)`, ... suffix. The oldest item keeps the plain name, so names stay the same between runs, with or without `--update`, `--latest` and `--since`.
+- Names too long for the filesystem (255 bytes) are shortened.
 - Subtitles are named after their video (`<video name>.vtt`) so players and media servers pick them up automatically.
 - Downloads go to a `.part` file and are only moved into place once complete and verified (size, and MD5 with `--checksum`). Interrupted downloads resume on the next run; a download that receives no data for 2 minutes is aborted.
 - Downloaded files and directories are readable by other users, so a media server running as a different user can read them.
-- `--import DIR` copies the media files from `DIR` into the download directory.
+- `--import DIR` copies the media files from `DIR` into the download directory. It works without `--download`; `jwb-index` then needs no network access, unless `--mode`, `--metadata` or `--download-subtitles` is also given.
+- An imported file with the same name (as in the download URL) and size as an indexed item (and the same MD5 with `--checksum`) is copied instead of downloaded, and only once.
+
+## Playlists and filesystem mode
+
+- The directory of the `--output` file is created when needed.
+- Local paths in a playlist file are relative to that file; in `run` and `stdout` mode they are valid from the current directory.
+- Links in HTML playlists are URL-encoded.
+- In filesystem mode, items with the same title are all kept, as `name`, `name (1)`, ...
+- `--clean-symlinks` removes old links inside the data directory; a data directory that is itself a symlink is kept.
 
 ## Metadata files
 
-With `--metadata`, every downloaded file gets an NFO file with the same name (`Some Video.mp4` gets `Some Video.nfo`). The media files themselves are never modified.
+With `--metadata`, every downloaded file gets an NFO file with the same name (`Some Video.mp4` gets `Some Video.nfo`). The media files themselves are never modified. `--metadata` also works without `--download`, for files that are already there.
+
+Files that would share an NFO file keep their extension in its name:
+
+- An audio file with the same name as a video or another audio file gets `<filename>.nfo` (`Song.mp3.nfo`); the video keeps `Song.nfo`.
+- Publication files that differ only in their extension, such as a PDF and an EPUB, each get `<filename>.nfo` (`es26_E.pdf.nfo`, `es26_E.epub.nfo`).
 
 NFO is the XML metadata format from Kodi:
 

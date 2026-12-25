@@ -37,11 +37,11 @@ jwb-music -L
 | `--category` | `-c` | all music categories | comma separated list of music categories to include |
 | `--checksum` | | `false` | verify MD5 checksums of downloads (and of existing files with `--fix-broken`) |
 | `--download` | `-d` | `true` | download music files (enabled by default) |
-| `--exclude` | | `""` | comma separated list of categories to skip |
+| `--exclude` | | `""` | comma separated list of categories to leave out of `--category` or the default set |
 | `--fix-broken` | | `false` | check the size (and MD5 with `--checksum`) of existing files and re-download broken ones |
 | `--free` | | `0` | disk space in MiB to keep free |
 | `--friendly` | `-H` | `false` | save downloads with human readable names |
-| `--import` | | `""` | copy music files from this directory into the library (offline import) |
+| `--import` | | `""` | copy music files from this directory into the library (offline import), also with `-d=false` |
 | `--lang` | `-l` | `E` | language code |
 | `--languages` | `-L` | `false` | display a list of valid language codes |
 | `--limit-rate` | `-R` | `25.0` | maximum download rate, in megabytes/s |
@@ -52,8 +52,8 @@ jwb-music -L
 | `--no-warning` | | `false` | do not warn when the disk space limit (`--free`) seems wrong |
 | `--quiet` | `-q` | `0` | less info, can be repeated (`-q`, `-qq`) or given a level (`--quiet=2`) |
 | `--safe-filenames` | | `false` (Windows: `true`) | use filesystem-safe filenames (automatically enabled on Windows) |
-| `--since` | | `0` | only index music newer than this date (YYYY-MM-DD) |
-| `--sort` | | `""` | sort output (newest, oldest, name, random) |
+| `--since` | | `""` | only index music newer than this date (YYYY-MM-DD) |
+| `--sort` | | `""` | sort output (newest, oldest, name, random); other values are rejected |
 | `--update` | | `false` | update existing categories with the latest music |
 
 ## Music Categories
@@ -82,6 +82,8 @@ Or download everything including JW Broadcasting:
 jwb-music -c AudioOriginalSongs,SJJMeetings,SJJChorus,SJJInstrumental,AudioChildrenSongs,KingdomMelodies,JWBroadcasting
 ```
 
+Filenames, `--import` and playlists behave as in `jwb-index`, see [Downloads and filenames](WIKI.md#downloads-and-filenames).
+
 ## Output Modes
 
 | Mode | Description |
@@ -103,6 +105,11 @@ jwb-music
 ### Download Kingdom Melodies only
 ```bash
 jwb-music -c KingdomMelodies
+```
+
+### Download all music except the vocals
+```bash
+jwb-music --exclude SJJChorus
 ```
 
 ### Download children's songs in Spanish
