@@ -206,16 +206,43 @@ func TestSetRandomVideoPicksFile(t *testing.T) {
 
 func TestSetRandomVideoSkipsHistory(t *testing.T) {
 	dir := t.TempDir()
-	vPath := filepath.Join(dir, "video.mp4")
-	if err := os.WriteFile(vPath, []byte("v"), 0o600); err != nil {
-		t.Fatal(err)
+	played := filepath.Join(dir, "played.mp4")
+	unplayed := filepath.Join(dir, "unplayed.mp4")
+	for _, p := range []string{played, unplayed} {
+		if err := os.WriteFile(p, []byte("v"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s := &config.Settings{WorkDir: dir, Quiet: 2}
-	vm := NewVideoManager(s)
-	vm.history = []string{vPath}
 
-	if vm.setRandomVideo() {
-		t.Error("setRandomVideo should return false when all videos are in history")
+	for i := 0; i < 20; i++ {
+		vm := NewVideoManager(s)
+		vm.history = []string{played}
+		if !vm.setRandomVideo() || vm.video != unplayed {
+			t.Fatalf("expected the unplayed video, got %q", vm.video)
+		}
+	}
+}
+
+func TestSetRandomVideoAllPlayedPicksLeastRecent(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.mp4")
+	b := filepath.Join(dir, "b.mp4")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("v"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &config.Settings{WorkDir: dir, Quiet: 2}
+
+	for i := 0; i < 20; i++ {
+		vm := NewVideoManager(s)
+		// a was played again after b; gone.mp4 has been deleted since
+		vm.history = []string{a, b, filepath.Join(dir, "gone.mp4"), a}
+		vm.pos = 50
+		if !vm.setRandomVideo() || vm.video != b || vm.pos != 0 {
+			t.Fatalf("expected %q from the start, got %q at %d", b, vm.video, vm.pos)
+		}
 	}
 }
 
@@ -316,5 +343,39 @@ func TestPlayVideoInterruptedKeepsPosition(t *testing.T) {
 	}
 	if restored.video != video || restored.pos < 120 {
 		t.Errorf("dump = %q at %d, want %q at >= 120", restored.video, restored.pos, video)
+	}
+}
+
+// The dump written when a video starts must hold that video's own position, not
+// time counted from the previous one.
+func TestPlayVideoStartDumpPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pos  int
+		want int
+	}{
+		{"new video", 0, 0},
+		{"resumed video", 120, 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			vm := NewVideoManager(&config.Settings{WorkDir: dir, Quiet: 2})
+			// A player that cannot start leaves the first dump untouched
+			vm.SetCmd([]string{filepath.Join(dir, "no-such-player")})
+			vm.video = filepath.Join(dir, "a.mp4")
+			vm.pos = tc.pos
+			vm.startTime = time.Now().Add(-10 * time.Minute) // previous video
+			if err := vm.playVideo(); err != nil {
+				t.Fatalf("playVideo() returned error: %v", err)
+			}
+
+			restored := NewVideoManager(&config.Settings{WorkDir: dir, Quiet: 2})
+			if err := restored.readDump(); err != nil {
+				t.Fatal(err)
+			}
+			if restored.pos < tc.want || restored.pos > tc.want+5 {
+				t.Errorf("saved position %d, want %d", restored.pos, tc.want)
+			}
+		})
 	}
 }
