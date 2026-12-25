@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/darkace1998/jw-scripts/internal/config"
 	"github.com/darkace1998/jw-scripts/internal/httpx"
@@ -25,10 +26,11 @@ import (
 const (
 	baseURL     = "https://data.jw-api.org/mediator/v1"
 	pubMediaURL = "https://b.jw-cdn.org/apis/pub-media/GETPUBMEDIALINKS"
-	// jwbStartYear and jwbStartMonth mark when JW Broadcasting began (October 2014 = issue 1).
-	// Issue numbers are sequential months: issue = (year-2014)*12 + month - 10 + 1
-	jwbStartYear  = 2014
-	jwbStartMonth = 10
+	// jwbStartYear and jwbStartMonth mark the month of issue 1 (January 2015,
+	// so that jwb-144 is December 2026).
+	// Issue numbers are sequential months: issue = (year-2015)*12 + month
+	jwbStartYear  = 2015
+	jwbStartMonth = 1
 
 	// qualityMatchBonus is the ranking bonus applied when a video resolution
 	// is within the requested quality limit.
@@ -38,12 +40,28 @@ const (
 	// state matches the requested preference.
 	subtitleMatchBonus = 100
 
+	// maxNameBytes is the longest filename that can be downloaded: most
+	// filesystems allow 255 bytes and ".part" is added while downloading.
+	maxNameBytes = 250
+
+	// shortNameBytes is the length longer names are shortened to, leaving
+	// some room for suffixes.
+	shortNameBytes = 240
+
+	// aboveLimitRank ranks videos when none is within the quality limit; it
+	// is larger than any video resolution.
+	aboveLimitRank = 1 << 20
+
 	// maxResponseSize is the maximum allowed API response body size (10 MiB).
 	maxResponseSize = 10 << 20
 
-	// jwbIssueLookback is how many monthly JW Broadcasting issues (besides
-	// the current one) are searched for audio files.
+	// jwbIssueLookback is how many monthly JW Broadcasting issues before the
+	// current one are searched for audio files.
 	jwbIssueLookback = 36
+
+	// jwbIssueLookahead is how many issues after the current month are
+	// searched, because programs are published ahead of their month.
+	jwbIssueLookahead = 1
 
 	// jwbFetchWorkers bounds the number of concurrent Publication Media API
 	// requests when indexing JW Broadcasting audio.
@@ -182,12 +200,10 @@ func (c *Client) GetBroadcastingMP3s() ([]*Category, error) {
 		Home: true,
 	}
 
-	// Compute the current JWB issue number. Issues are numbered sequentially by
-	// month starting from October 2014 (issue 1). Going back 36 issues = 3 years.
-	now := time.Now()
-	startIssue := (now.Year()-jwbStartYear)*12 + int(now.Month()) - jwbStartMonth + 1
+	// Going back 36 issues = 3 years.
+	current := jwbIssue(time.Now())
 	var issues []int
-	for issue := startIssue; issue >= startIssue-jwbIssueLookback && issue >= 1; issue-- {
+	for issue := current + jwbIssueLookahead; issue >= current-jwbIssueLookback && issue >= 1; issue-- {
 		issues = append(issues, issue)
 	}
 
@@ -255,13 +271,11 @@ func (c *Client) GetBroadcastingMP3s() ([]*Category, error) {
 			// Parse date from the modified datetime
 			if f.File.ModifiedDatetime != "" {
 				if date, err := parsePubMediaDate(f.File.ModifiedDatetime); err == nil {
-					if date.Unix() < c.settings.MinDate {
-						continue
-					}
-					if c.settings.MaxDate > 0 && date.Unix() > c.settings.MaxDate {
-						continue
-					}
 					media.Date = date.Unix()
+					if !c.inDateRange(media.Date) {
+						cat.Unlisted = append(cat.Unlisted, media)
+						continue
+					}
 				}
 			}
 
@@ -269,12 +283,23 @@ func (c *Client) GetBroadcastingMP3s() ([]*Category, error) {
 		}
 	}
 
-	if len(cat.Contents) > 0 {
+	if len(cat.Contents) > 0 || len(cat.Unlisted) > 0 {
 		result = append(result, cat)
 	}
 
 	AssignFilenames(c.settings, result)
 	return result, errors.Join(errs...)
+}
+
+// jwbIssue returns the number of the JW Broadcasting issue for the month of t.
+func jwbIssue(t time.Time) int {
+	return (t.Year()-jwbStartYear)*12 + int(t.Month()) - jwbStartMonth + 1
+}
+
+// inDateRange reports whether a publication date is within the requested
+// date range.
+func (c *Client) inDateRange(unix int64) bool {
+	return unix >= c.settings.MinDate && (c.settings.MaxDate <= 0 || unix <= c.settings.MaxDate)
 }
 
 // fetchPubMediaMP3s fetches MP3 files for a specific publication from the Publication Media API.
@@ -322,6 +347,8 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 	var result []*Category
 
 	processed := make(map[string]bool)
+	names := make(map[string]string) // category names by key
+	var unlisted []*Media            // out-of-range media in update mode
 	var errs []error
 
 	for len(queue) > 0 {
@@ -358,6 +385,9 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 		if !c.settings.Update {
 			result = append(result, cat)
 		}
+		if cat.Name != "" {
+			names[cat.Key] = cat.Name
+		}
 
 		for _, sub := range catResp.Category.Subcategories {
 			subCat := &Category{
@@ -365,6 +395,9 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 				Name: sub.Name,
 			}
 			cat.Contents = append(cat.Contents, subCat)
+			if sub.Name != "" {
+				names[sub.Key] = sub.Name
+			}
 			if !util.Contains(c.settings.ExcludeCategories, sub.Key) {
 				queue = append(queue, sub.Key)
 			}
@@ -411,6 +444,7 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 				SubtitleURL: bestFile.Subtitles.URL,
 			}
 
+			listed := true
 			if m.FirstPublished != "" {
 				date, err := parseDate(m.FirstPublished)
 				if err != nil {
@@ -418,14 +452,17 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 						fmt.Fprintf(os.Stderr, "could not get timestamp on: %s\n", m.Title)
 					}
 				} else {
-					if date.Unix() < c.settings.MinDate {
-						continue
-					}
-					if c.settings.MaxDate > 0 && date.Unix() > c.settings.MaxDate {
-						continue
-					}
 					media.Date = date.Unix()
+					listed = c.inDateRange(media.Date)
 				}
+			}
+			if !listed {
+				if c.settings.Update {
+					unlisted = append(unlisted, media)
+				} else {
+					cat.Unlisted = append(cat.Unlisted, media)
+				}
+				continue
 			}
 
 			if c.settings.Update {
@@ -450,6 +487,16 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 		}
 	}
 
+	if c.settings.Update {
+		// Categories created from primaryCategory only have a key
+		for _, cat := range result {
+			cat.Name = names[cat.Key]
+		}
+		if len(result) > 0 {
+			result[len(result)-1].Unlisted = unlisted
+		}
+	}
+
 	AssignFilenames(c.settings, result)
 	return result, errors.Join(errs...)
 }
@@ -465,23 +512,32 @@ func (c *Client) ParseBroadcasting() ([]*Category, error) {
 // published. Subtitles are named after their video ("<video name>.vtt") so
 // players and media servers associate them automatically.
 //
-// Imported media (LocalPath set) keep their filenames. The function can be
-// called again on combined results and produces the same names.
+// Imported media (LocalPath set) keep their filenames, unless those are too
+// long to be copied. Unlisted media are named along with the others. The
+// function can be called again on combined results and produces the same
+// names.
 func AssignFilenames(s *config.Settings, data []*Category) {
 	used := make(map[string]bool)
-	var all []*Media
+	var all, longImports []*Media
 	for _, cat := range data {
 		for _, item := range cat.Contents {
 			m, ok := item.(*Media)
 			if !ok {
 				continue
 			}
-			if m.LocalPath != "" {
+			switch {
+			case m.LocalPath == "":
+				all = append(all, m)
+			case len(m.Filename) > maxNameBytes:
+				longImports = append(longImports, m)
+			default:
 				used[strings.ToLower(m.Filename)] = true
-				continue
 			}
-			all = append(all, m)
 		}
+		all = append(all, cat.Unlisted...)
+	}
+	for _, m := range longImports {
+		m.Filename = makeUniqueFilename(shortenFilename(m.Filename), used)
 	}
 
 	sort.SliceStable(all, func(i, j int) bool {
@@ -530,20 +586,31 @@ func getBestVideo(files []File, quality int, subtitles bool) *File {
 	var bestFile *File
 	maxRank := -1
 
+	fits := false
+	for i := range files {
+		if res := resolution(files[i].Label); res > 0 && res <= quality {
+			fits = true
+			break
+		}
+	}
+
 	for i := range files {
 		file := &files[i]
-		rank := 0
-		res, err := strconv.Atoi(strings.TrimSuffix(file.Label, "p"))
-		if err != nil {
-			// Non-numeric label; treat resolution as 0 (lowest priority)
-			res = 0
-		}
-		rank += res / 10
+		res := resolution(file.Label)
+		rank, subtitleBonus := res/10, subtitleMatchBonus
 		if res > 0 && res <= quality {
 			rank += qualityMatchBonus
 		}
+		if !fits {
+			// Every video is above the limit, so the lowest resolution is
+			// best; unknown resolutions come last.
+			rank, subtitleBonus = 0, aboveLimitRank
+			if res > 0 {
+				rank = aboveLimitRank - res
+			}
+		}
 		if file.Subtitled == subtitles {
-			rank += subtitleMatchBonus
+			rank += subtitleBonus
 		}
 
 		if rank > maxRank {
@@ -553,6 +620,16 @@ func getBestVideo(files []File, quality int, subtitles bool) *File {
 	}
 
 	return bestFile
+}
+
+// resolution returns the vertical resolution of a label such as "720p", or 0
+// for a non-numeric label (lowest priority).
+func resolution(label string) int {
+	res, err := strconv.Atoi(strings.TrimSuffix(label, "p"))
+	if err != nil || res < 0 {
+		return 0
+	}
+	return res
 }
 
 // getBestAudio returns the first audio file from a list of files.
@@ -604,7 +681,8 @@ func isWindowsReservedName(name string) bool {
 // element: path separators and control characters are always removed, and
 // in safe mode characters and names that Windows rejects are replaced too.
 // Leading dots are removed so names never hide files or refer to "." or
-// ".."; an empty string means no usable name.
+// ".."; an empty string means no usable name. Names too long for the
+// filesystem are shortened.
 func FormatFilename(s string, safe bool) string {
 	return formatFilename(s, safe)
 }
@@ -636,7 +714,36 @@ func formatFilename(s string, safe bool) string {
 		}
 	}
 	// Leading dots would hide the file (and "." / ".." are not filenames)
-	return strings.TrimLeft(result, ". ")
+	return shortenFilename(strings.TrimLeft(result, ". "))
+}
+
+// shortExtRegex matches what can be a file extension. A dot inside a long
+// title is usually followed by something else.
+var shortExtRegex = regexp.MustCompile(`^\.[A-Za-z0-9]{1,8}$`)
+
+// shortenFilename shortens a name that is too long to be downloaded, keeping
+// its extension. Other names are returned unchanged.
+func shortenFilename(name string) string {
+	if len(name) <= maxNameBytes {
+		return name
+	}
+	ext := filepath.Ext(name)
+	if !shortExtRegex.MatchString(ext) {
+		ext = ""
+	}
+	return truncateName(strings.TrimSuffix(name, ext), shortNameBytes-len(ext)) + ext
+}
+
+// truncateName cuts name to at most limit bytes without splitting a rune or
+// leaving a trailing dot or space.
+func truncateName(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	for limit > 0 && !utf8.RuneStart(name[limit]) {
+		limit--
+	}
+	return strings.TrimRight(name[:limit], ". ")
 }
 
 func getFilename(fileURL string, safe bool) string {
@@ -688,7 +795,15 @@ func makeUniqueFilename(filename string, usedFilenames map[string]bool) string {
 	for usedFilenames[strings.ToLower(filename)] {
 		ext := filepath.Ext(originalFilename)
 		nameWithoutExt := strings.TrimSuffix(originalFilename, ext)
-		filename = fmt.Sprintf("%s (%d)%s", nameWithoutExt, counter, ext)
+		suffix := fmt.Sprintf(" (%d)", counter)
+		if len(nameWithoutExt)+len(suffix)+len(ext) > maxNameBytes {
+			// A dot early in a long title does not start an extension
+			if !shortExtRegex.MatchString(ext) {
+				nameWithoutExt, ext = originalFilename, ""
+			}
+			nameWithoutExt = truncateName(nameWithoutExt, shortNameBytes-len(suffix)-len(ext))
+		}
+		filename = nameWithoutExt + suffix + ext
 		counter++
 	}
 

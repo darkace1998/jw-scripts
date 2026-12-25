@@ -61,9 +61,10 @@ func ShowProgress(quiet int) bool {
 	return quiet < 1 && term.IsTerminal(int(os.Stderr.Fd())) // #nosec G115 - file descriptors fit in int
 }
 
-// DownloadAll downloads all media files. Individual failures do not stop the
-// run; they are summarized in the returned error once everything else has
-// been processed.
+// DownloadAll downloads all media files (with --download), copies imported
+// files and writes subtitles and metadata as requested. Individual failures do
+// not stop the run; they are summarized in the returned error once everything
+// else has been processed.
 func DownloadAll(s *config.Settings, data []*api.Category) error {
 	wd := filepath.Join(s.WorkDir, s.SubDir)
 	if err := MkdirAll(wd); err != nil {
@@ -85,6 +86,14 @@ func DownloadAll(s *config.Settings, data []*api.Category) error {
 		return mediaList[i].Date > mediaList[j].Date
 	})
 
+	// Imported files are copied even without --download
+	var wanted []*api.Media
+	for _, media := range mediaList {
+		if s.Download || copySource(media) != "" {
+			wanted = append(wanted, media)
+		}
+	}
+
 	var errs []error
 
 	if s.DownloadSubtitles {
@@ -93,7 +102,7 @@ func DownloadAll(s *config.Settings, data []*api.Category) error {
 		}
 	}
 
-	if s.Download {
+	if len(wanted) > 0 {
 		if s.KeepFree > 0 && s.Warning && s.Quiet < 2 {
 			fmt.Fprintf(os.Stderr, "warning: disk space limit is set: old MP4 files in %s will be DELETED when free space drops below %d MiB (disable this warning with --no-warning)\n",
 				wd, s.KeepFree/(1024*1024))
@@ -110,7 +119,7 @@ func DownloadAll(s *config.Settings, data []*api.Category) error {
 
 		var downloadList []*api.Media
 		checkedFiles := make(map[string]bool)
-		for _, media := range mediaList {
+		for _, media := range wanted {
 			if media.Filename == "" || checkedFiles[media.Filename] {
 				continue
 			}
@@ -150,7 +159,11 @@ func DownloadAll(s *config.Settings, data []*api.Category) error {
 	}
 
 	if s.WriteMetadata {
-		if failed := writeAllMetadata(s, mediaList, categoryOf, wd); failed > 0 {
+		var unlisted []*api.Media
+		for _, cat := range data {
+			unlisted = append(unlisted, cat.Unlisted...)
+		}
+		if failed := writeAllMetadata(s, mediaList, unlisted, categoryOf, wd); failed > 0 {
 			errs = append(errs, fmt.Errorf("failed to write metadata for %d files", failed))
 		}
 	}
@@ -175,12 +188,14 @@ func diskLimitReason(err error) string {
 
 // writeAllMetadata writes an NFO metadata file (read by Jellyfin, Emby, Kodi
 // and Plex NFO agents) next to every media file that exists locally.
-// Unchanged NFO files are not rewritten. It returns the number of failures.
-func writeAllMetadata(s *config.Settings, mediaList []*api.Media, categoryOf map[*api.Media]*api.Category, directory string) int {
+// Unchanged NFO files are not rewritten. unlisted media are only used to
+// detect shared names. It returns the number of failures.
+func writeAllMetadata(s *config.Settings, mediaList, unlisted []*api.Media, categoryOf map[*api.Media]*api.Category, directory string) int {
 	if s.Quiet < 1 {
 		fmt.Fprintln(os.Stderr, "writing metadata")
 	}
 
+	stems := mediaStems(directory, mediaList, unlisted)
 	written := make(map[string]bool)
 	count, failed := 0, 0
 	for _, media := range mediaList {
@@ -194,6 +209,8 @@ func writeAllMetadata(s *config.Settings, mediaList []*api.Media, categoryOf map
 		}
 
 		meta := metadata.FromMedia(s.Lang, categoryOf[media], media)
+		// "<stem>.nfo" belongs to the video, which media servers read it for
+		meta.SharedName = !isVideo(media.Filename) && len(stems[stemKey(media.Filename)]) > 1
 		if err := metadata.Write(directory, media.Filename, meta); err != nil {
 			failed++
 			if s.Quiet < 2 {
@@ -208,6 +225,56 @@ func writeAllMetadata(s *config.Settings, mediaList []*api.Media, categoryOf map
 		fmt.Fprintf(os.Stderr, "wrote metadata for %d files\n", count)
 	}
 	return failed
+}
+
+// videoExts and audioExts are the extensions of media files, which may have
+// sidecar files.
+var (
+	videoExts = map[string]bool{".mp4": true, ".m4v": true, ".mkv": true, ".mov": true, ".webm": true}
+	audioExts = map[string]bool{".mp3": true, ".m4a": true, ".aac": true, ".ogg": true, ".wav": true}
+)
+
+func isVideo(name string) bool {
+	return videoExts[strings.ToLower(filepath.Ext(name))]
+}
+
+func isMedia(name string) bool {
+	return isVideo(name) || audioExts[strings.ToLower(filepath.Ext(name))]
+}
+
+// stemKey is a filename without extension, for case-insensitive comparison.
+func stemKey(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+}
+
+// mediaStems returns the names of the media files per stem, both indexed ones
+// and those already in directory.
+func mediaStems(directory string, lists ...[]*api.Media) map[string]map[string]bool {
+	stems := make(map[string]map[string]bool)
+	add := func(name string) {
+		if !isMedia(name) {
+			return
+		}
+		key := stemKey(name)
+		if stems[key] == nil {
+			stems[key] = make(map[string]bool)
+		}
+		// Lower-case: the filesystem may not distinguish case
+		stems[key][strings.ToLower(name)] = true
+	}
+	for _, list := range lists {
+		for _, media := range list {
+			add(media.Filename)
+		}
+	}
+	// An unreadable directory only means that nothing is known about it
+	entries, _ := os.ReadDir(directory)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			add(entry.Name())
+		}
+	}
+	return stems
 }
 
 // downloadAllSubtitles downloads missing subtitle files and returns the
@@ -299,17 +366,26 @@ func verifyFile(s *config.Settings, media *api.Media, path string) error {
 	return nil
 }
 
+// copySource returns the local file that media is copied from, or "" when it
+// has to be downloaded.
+func copySource(media *api.Media) string {
+	if media.LocalPath != "" {
+		return media.LocalPath
+	}
+	return media.CopyFrom
+}
+
 // downloadMedia downloads (or, for imported media, copies) a media file to a
 // ".part" file, verifies it and moves it into place.
 func downloadMedia(s *config.Settings, media *api.Media, directory string) error {
 	file := filepath.Join(directory, media.Filename)
 	tmpFile := file + ".part"
 
-	if media.LocalPath != "" {
+	if source := copySource(media); source != "" {
 		if s.Quiet < 2 {
 			fmt.Fprintf(os.Stderr, "importing: %s\n", media.Filename)
 		}
-		if err := copyFile(media.LocalPath, tmpFile); err != nil {
+		if err := copyFile(source, tmpFile); err != nil {
 			_ = os.Remove(tmpFile)
 			return err
 		}
@@ -614,17 +690,28 @@ func diskCleanup(s *config.Settings, directory string, referenceMedia *api.Media
 }
 
 // removeMediaFile deletes a media file together with its subtitle and
-// metadata sidecar files.
+// metadata sidecar files. "<stem>.vtt" and "<stem>.nfo" are kept when another
+// file with the same stem still exists and may own them; they are removed with
+// a video unless another video remains.
 func removeMediaFile(directory, name string) error {
 	if err := os.Remove(filepath.Join(directory, name)); err != nil {
 		return err
 	}
-	base := strings.TrimSuffix(name, filepath.Ext(name))
-	for _, companion := range []string{
-		base + ".vtt",
-		filepath.Base(metadata.NFOPath(directory, name)),
+	companions := []string{
+		filepath.Base(metadata.SharedNFOPath(directory, name)),
 		filepath.Base(metadata.LegacySidecarPath(directory, name)),
-	} {
+	}
+	shared := false
+	for other := range mediaStems(directory)[stemKey(name)] {
+		if !isVideo(name) || isVideo(other) {
+			shared = true
+		}
+	}
+	if !shared {
+		base := strings.TrimSuffix(name, filepath.Ext(name))
+		companions = append(companions, base+".vtt", filepath.Base(metadata.NFOPath(directory, name)))
+	}
+	for _, companion := range companions {
 		if err := os.Remove(filepath.Join(directory, companion)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
